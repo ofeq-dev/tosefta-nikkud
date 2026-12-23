@@ -62,3 +62,8 @@ decided.
 ```sh
 python -m unittest   # run the tests
 ```
+
+## License
+
+The code is [MIT](LICENSE). The texts in `texts/` are not covered by it: they keep the licenses of
+their original sources (they are published on AlHaTorah.org and Sefaria).
