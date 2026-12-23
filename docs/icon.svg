@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <title>tosefta-nikkud</title>
+  <rect width="128" height="128" rx="28" fill="#1f3a5f"/>
+  <!-- a letter bet: roof, back and base -->
+  <path d="M30 26 H84 Q98 26 98 40 V82 M24 82 H106" fill="none" stroke="#f4ecd8" stroke-width="11" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- dagesh -->
+  <circle cx="68" cy="54" r="6" fill="#e8a33d"/>
+  <!-- qamats under it -->
+  <path d="M48 100 H88 M68 100 V114" fill="none" stroke="#e8a33d" stroke-width="7" stroke-linecap="round"/>
+</svg>

@@ -1,4 +1,6 @@
-# tosefta-nikkud
+<p align="center"><img src="docs/icon.svg" width="96" alt=""></p>
+
+<h1 align="center">tosefta-nikkud</h1>
 
 Adds nikkud to Lieberman's Tosefta (MS Vienna) by taking it from a separate pointed edition. The
 Lieberman text, notes included, is never changed. Anything uncertain is flagged for review.
