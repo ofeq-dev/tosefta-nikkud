@@ -1,0 +1,20 @@
+abbreviation	expansions	pointed
+# expansions: the pointed full words the abbreviation can stand for, separated by |,
+#   spelled so the abbreviation's letters are their first letters.
+# pointed: optional; when given it is used verbatim (it may be bare). When empty,
+#   each letter keeps only the marks that every expansion gives it.
+# Single-letter abbreviations (ר', ה', ח') and acronyms (אע"פ) are always bare and need no entry.
+אמ'	אָמַר|אָמְרוּ	
+ואמ'	וְאָמַר|וְאָמְרוּ	
+או'	אוֹמֵר|אוֹמְרִים	
+אומ'	אוֹמֵר|אוֹמְרִים	
+ואו'	וְאוֹמֵר|וְאוֹמְרִים	
+ואומ'	וְאוֹמֵר|וְאוֹמְרִים	
+לומ'	לוֹמַר	
+שנ'	שֶׁנֶּאֱמַר	
+שנאמ'	שֶׁנֶּאֱמַר	
+נאמ'	נֶאֱמַר	
+אפי'	אֲפִילּוּ	
+וגו'	וְגוֹמֵר	וגו'
+וגומ'	וְגוֹמֵר	וגומ'
+וכו'	וְכוּלֵּיהּ	וכו'
