@@ -10,3 +10,8 @@ The main risk in this project is that nikkud silently decides between readings t
 
 - **Leave every uncertain word bare until reviewed.** This is safer, but it leaves much of the text unpointed and gives the reviewer nothing to accept. We rejected it because the output is not final until review anyway.
 - **Take the Pointed text's full word for abbreviations** (`אמ'` → `אָמַ'`). We rejected it because it silently picks אָמַר over אָמְרוּ.
+
+## Amended 2026-12-25
+
+- **Homographs.** A spelling that is pointed more than one way no longer gets a Flag when nothing else at the spot is in doubt (107 of 114 cases in Rosh HaShanah): the surrounding words match, so the Pointed text is reading the same sentence. These words are listed in the report instead. The cost is that a mistake in the Pointed text itself is easier to miss.
+- **Missing words.** A word the Pointed text lacks at a spot, or replaces with another, is pointed the one way that word is pointed elsewhere in the Pointed texts, and always flagged "suggested". Words with several readings, and Abbreviations, are still left as before.

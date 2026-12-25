@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{TITLE}}</title>
+<style>{{CSS}}</style>
+</head>
+<body>
+<header class="top">
+  <h1>{{TITLE}}</h1>
+  <nav id="tabs">
+    <button type="button" data-tab="text">Text</button>
+    <button type="button" data-tab="groups">Groups</button>
+  </nav>
+  <div class="step">
+    <select id="filter" aria-label="Group"></select>
+    <button type="button" id="prev" aria-label="Previous">‹</button>
+    <button type="button" id="next">Next</button>
+  </div>
+  <div class="saving"><span id="saved" role="status"></span><button type="button" id="download" hidden>Download answers</button></div>
+</header>
+<main>
+  <ul id="problems" hidden></ul>
+  <section id="text" class="tab">
+    <div id="heads">
+      <button type="button" data-col="pointed">Pointed edition</button>
+      <button type="button" data-col="base">Lieberman</button>
+      <button type="button" data-col="new">Lieberman, pointed</button>
+    </div>
+    <div id="rows"></div>
+  </section>
+  <section id="groups" class="tab" hidden><div id="rail"></div><div id="list"></div></section>
+</main>
+<div id="toast" role="status" hidden></div>
+<script type="application/json" id="data">{{DATA}}</script>
+<script>{{JS}}</script>
+</body>
+</html>
