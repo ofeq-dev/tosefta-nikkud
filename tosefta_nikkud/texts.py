@@ -66,6 +66,8 @@ class Halakhah:
     label: str
     words: list = field(default_factory=list)
     notes: list = field(default_factory=list)
+    start: int = 0  # offsets of its text in the file
+    end: int = 0
 
 
 @dataclass
@@ -83,6 +85,8 @@ class BaseText:
 @dataclass
 class PWord:
     text: str  # pointed, NFC
+    start: int = 0
+    end: int = 0
 
     def __post_init__(self):
         self.clusters = clusters(self.text)
@@ -94,11 +98,14 @@ class PHalakhah:
     perek: str
     label: str
     words: list
+    start: int = 0  # offsets of its text in PointedText.raw
+    end: int = 0
 
 
 @dataclass
 class PointedText:
     perakim: dict  # perek label -> list of PHalakhah
+    raw: str = ""
 
 
 def _line_no(text, offset):
@@ -168,7 +175,7 @@ def read_base(path) -> BaseText:
     for plabel, hals in _structure(raw, path):
         perek = Perek(plabel)
         for hlabel, cstart, cend in hals:
-            hal = Halakhah(plabel, hlabel)
+            hal = Halakhah(plabel, hlabel, start=cstart, end=cend)
             depth = 0
             pending_attach = None
             pending_notes = []
@@ -264,7 +271,9 @@ def read_pointed(path) -> PointedText:
     for plabel, hals in _structure(raw, path):
         lst = []
         for hlabel, cstart, cend in hals:
-            content = re.sub(r"\([^()\n]*\)", " ", raw[cstart:cend])  # Bible references
-            lst.append(PHalakhah(plabel, hlabel, [PWord(w) for w in POINTED_WORD.findall(content)]))
+            # Bible references are blanked out, keeping every offset.
+            content = re.sub(r"\([^()\n]*\)", lambda m: " " * len(m.group()), raw[cstart:cend])
+            words = [PWord(m.group(), cstart + m.start(), cstart + m.end()) for m in POINTED_WORD.finditer(content)]
+            lst.append(PHalakhah(plabel, hlabel, words, cstart, cend))
         perakim[plabel] = lst
-    return PointedText(perakim)
+    return PointedText(perakim, raw)

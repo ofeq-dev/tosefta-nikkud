@@ -4,7 +4,7 @@ import collections
 import glob
 import os
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from . import align as A
 from .hebrew import (
@@ -12,7 +12,7 @@ from .hebrew import (
     render, strip_marks,
 )
 from .tables import (
-    read_abbreviations, read_corrections, read_equivalences, read_halakhah_overrides,
+    read_abbreviations, read_corrections, read_equivalences, read_fixed_words, read_halakhah_overrides,
 )
 from .texts import FormatError, read_base, read_pointed
 from .transfer import split_join, transfer
@@ -31,10 +31,19 @@ POINTED_REASONS = {
     "neighbour-differs": "A neighbouring word differs between the two texts.",
     "follows-variant": "The Pointed text follows a variant of the note here.",
     "article": "The Pointed text reads של with the article (שֶׁלַּ…); pointed without it.",
+    "suggested": "The Pointed text lacks this word here; pointed the one way it is pointed elsewhere.",
     "abbreviation-mismatch": "The Pointed text's word is not one of this abbreviation's expansions.",
 }
 REASONS = {**BARE_REASONS, **POINTED_REASONS}
 
+# Flags about the difference between the two texts at a spot; neighbouring words that carry them are
+# reviewed together.
+DIFFERENCE_REASONS = {
+    "no-counterpart", "different-word", "suggested", "neighbour-differs", "follows-variant",
+    "abbreviation-mismatch",
+}
+
+SALIK = {"סליק", "סליקא", "סליקה"}
 VGU = {"וגו", "וגומ"}
 SINGLE_LETTER_PREFIXES = set("ובלשהמכד")
 
@@ -48,6 +57,11 @@ class Outcome:
     counterpart: str = None  # the Pointed text's word, as written
     cp_clusters: list = None  # clusters the pointing came from
     homographs: list = field(default_factory=list)
+    source: object = None  # the Pointed text's word it is matched with (texts.PWord)
+    completion: str = ""  # the rest of a verse, added before this word
+    gap_before: list = field(default_factory=list)  # Pointed text's extra words (PWord) before this one
+    gap_after: list = field(default_factory=list)  # and after it, at the end of a passage
+    settled: bool = False  # a homograph with nothing else in doubt: listed, not flagged
     variant_sigla: list = field(default_factory=list)
     correction: object = None
 
@@ -71,6 +85,8 @@ class PerekPairing:
 @dataclass
 class Result:
     name: str
+    base: object  # texts.BaseText
+    pointed: object  # texts.PointedText
     output: str
     outcomes: list  # every running word, in order
     pairings: list
@@ -80,6 +96,8 @@ class Result:
     abbreviation_candidates: dict  # abbreviation -> Counter of Pointed text words
     equivalence_candidates: collections.Counter
     correction_problems: list
+    items: list  # flags grouped for review: lists of consecutive outcome indices
+    corrections_text: str  # corrections.tsv as it stands
 
 
 def run(masekhet_dir, data_dir=None) -> Result:
@@ -90,9 +108,15 @@ def run(masekhet_dir, data_dir=None) -> Result:
     pointed = read_pointed(os.path.join(masekhet_dir, "menukad.txt"))
     abbreviations = read_abbreviations(os.path.join(data_dir, "abbreviations.tsv"))
     equivalences = frozenset(read_equivalences(os.path.join(data_dir, "equivalences.tsv")))
-    corrections, correction_problems = read_corrections(os.path.join(masekhet_dir, "corrections.tsv"))
+    fixed_words = read_fixed_words(os.path.join(data_dir, "fixed-words.tsv"))
+    corrections_path = os.path.join(masekhet_dir, "corrections.tsv")
+    corrections, correction_problems = read_corrections(corrections_path)
+    corrections_text = ""
+    if os.path.exists(corrections_path):
+        with open(corrections_path, encoding="utf-8") as f:
+            corrections_text = f.read().lstrip("\ufeff")
     overrides = read_halakhah_overrides(os.path.join(masekhet_dir, "halakhot.tsv"))
-    readings = _reading_index(os.path.dirname(masekhet_dir), pointed)
+    homographs, known = _reading_index(os.path.dirname(masekhet_dir), pointed)
 
     missing = [p.label for p in base.perakim if p.label not in pointed.perakim]
     extra = [lab for lab in pointed.perakim if lab not in {p.label for p in base.perakim}]
@@ -109,8 +133,18 @@ def run(masekhet_dir, data_dir=None) -> Result:
 
     for perek in base.perakim:
         phals = pointed.perakim[perek.label]
+        colophon = set()
+        if perek.halakhot:
+            last = perek.halakhot[-1].words
+            colophon = {id(w) for w in last[_colophon_start(last):]}
+        if phals:
+            cut = _colophon_start(phals[-1].words)
+            if cut < len(phals[-1].words):
+                kept = phals[-1].words[:cut]
+                phals = phals[:-1] + ([replace(phals[-1], words=kept)] if kept else [])
         groups = A.pair_halakhot(
-            [(h.label, [A.skeleton(w.text) for w in h.words if not w.deleted]) for h in perek.halakhot],
+            [(h.label, [A.skeleton(w.text) for w in h.words if not w.deleted and id(w) not in colophon])
+             for h in perek.halakhot],
             [(h.label, [A.skeleton(w.text) for w in h.words]) for h in phals],
             overrides.get(perek.label),
         )
@@ -118,13 +152,14 @@ def run(masekhet_dir, data_dir=None) -> Result:
         for g in groups:
             words = [w for i in g.base for w in perek.halakhot[i].words]
             pwords = [w for j in g.pointed for w in phals[j].words]
-            outs = [Outcome(w) for w in words]
-            live = [k for k, w in enumerate(words) if not w.deleted]
+            outs = [Outcome(w, status="colophon" if id(w) in colophon else "") for w in words]
+            live = [k for k, w in enumerate(words) if not w.deleted and id(w) not in colophon]
             ops = A.align_words([words[k].text for k in live], [p.text for p in pwords], equivalences)
             # Re-index ops onto all words (deleted words take no part in matching).
             ops = [(op[0], live[op[1]]) + op[2:] if op[0] in "mjb" else op for op in ops]
-            _point_group(outs, words, pwords, ops, abbreviations, equivalences, inserts, abbr_cands, equiv_cands)
-            _flag_homographs(outs, readings)
+            _point_group(outs, words, pwords, ops, abbreviations, equivalences, fixed_words, inserts, abbr_cands, equiv_cands)
+            _suggest(outs, known, homographs)
+            _flag_homographs(outs, homographs)
             outcomes += outs
             for i in g.base:
                 for note in perek.halakhot[i].notes:
@@ -142,6 +177,12 @@ def run(masekhet_dir, data_dir=None) -> Result:
         mapping = _map_lemma(note, hal_outs)
         mapped_notes.append((note, [(lw, index_of[id(hal_outs[r].word)] if r is not None else None) for lw, r in mapping]))
         _flag_followed_variant(note, mapping, hal_outs)
+
+    # A homograph is only in doubt where something else at the spot is: when the words around it
+    # match, the Pointed text is reading the same sentence.
+    for o in outcomes:
+        if o.flags == ["homograph"]:
+            o.flags, o.settled = [], True
 
     # Corrections.
     unused = dict(corrections)
@@ -166,21 +207,49 @@ def run(masekhet_dir, data_dir=None) -> Result:
         if o.pointed is not None and o.pointed != o.word.text:
             edits.append((o.word.start, o.word.end, o.pointed))
     for note, mapping in mapped_notes:
-        edits += _point_note(note, mapping, outcomes, abbreviations, equivalences, abbr_cands)
+        edits += _point_note(note, mapping, outcomes, abbreviations, equivalences, fixed_words, abbr_cands)
     output = _apply(base.raw, edits, inserts)
     _check_output(base.raw, output, outcomes)
 
     return Result(
-        name, output, outcomes, pairings, mapped_notes, len(inserts),
+        name, base, pointed, output, outcomes, pairings, mapped_notes, len(inserts),
         [o for o in outcomes if o.status == "spelling" and o.pointed],
         dict(abbr_cands), equiv_cands, correction_problems,
+        _review_items(outcomes), corrections_text,
     )
+
+
+def _colophon_start(words):
+    """Index where a closing `סליק פירקא…` / `סליקא מסכת…` starts, or len(words)."""
+    plain = [A.plain(w.text) for w in words]
+    for k in range(max(0, len(words) - 10), len(words)):
+        if plain[k] in SALIK and any(x.startswith(("פירק", "פרק", "מסכ")) for x in plain[k + 1:]):
+            return k
+    return len(words)
+
+
+def _review_items(outcomes):
+    """Flagged words, with consecutive words flagged for the same difference put together."""
+    items = []
+    for k, o in enumerate(outcomes):
+        if not o.flags:
+            continue
+        prev = outcomes[items[-1][-1]] if items else None
+        if (
+            prev and items[-1][-1] == k - 1
+            and (prev.word.perek, prev.word.halakhah) == (o.word.perek, o.word.halakhah)
+            and DIFFERENCE_REASONS & set(prev.flags) and DIFFERENCE_REASONS & set(o.flags)
+        ):
+            items[-1].append(k)
+        else:
+            items.append([k])
+    return items
 
 
 # ---------------------------------------------------------------- pointing the running text
 
 
-def _point_group(outs, words, pwords, ops, abbreviations, equivalences, inserts, abbr_cands, equiv_cands):
+def _point_group(outs, words, pwords, ops, abbreviations, equivalences, fixed_words, inserts, abbr_cands, equiv_cands):
     consumed = set()  # op indices of pointed-only words that are expected (verse completions etc.)
 
     # Verse completions: Pointed words around a Base וגו' that the Base text cut short.
@@ -211,14 +280,18 @@ def _point_group(outs, words, pwords, ops, abbreviations, equivalences, inserts,
         if js:
             text = " ".join(pwords[j].text for j in sorted(js))
             inserts.append((w.attach, f"<vc>{text}</vc> "))
+            outs[i].completion = text
         outs[i].status = "vgu"
 
     # Pointed-only words next to an acronym are its expansion (אע"פ / אַף עַל פִּי).
     for k, op in enumerate(ops):
-        if op[0] == "p":
+        if op[0] in "mb" and is_acronym(words[op[1]].text):
+            initials = set(A.plain(words[op[1]].text))
             for d in (-1, 1):
-                if 0 <= k + d < len(ops) and ops[k + d][0] in "mb" and is_acronym(words[ops[k + d][1]].text):
-                    consumed.add(k)
+                a = k + d
+                while 0 <= a < len(ops) and ops[a][0] == "p" and A.plain(pwords[ops[a][1]].text)[0] in initials:
+                    consumed.add(a)
+                    a += d
 
     for i, w in enumerate(words):
         if w.deleted:
@@ -229,7 +302,7 @@ def _point_group(outs, words, pwords, ops, abbreviations, equivalences, inserts,
             i, j = op[1], op[2]
             if outs[i].status == "vgu":
                 continue
-            _point_word(outs[i], pwords[j].text, pwords[j].clusters, abbreviations, equivalences, abbr_cands, equiv_cands)
+            _point_word(outs[i], pwords[j].text, pwords[j].clusters, abbreviations, equivalences, fixed_words, abbr_cands, equiv_cands)
         elif op[0] == "j":
             i, j = op[1], op[2]
             split = split_join(pwords[j].clusters, len(letters(words[i].text)))
@@ -239,18 +312,33 @@ def _point_group(outs, words, pwords, ops, abbreviations, equivalences, inserts,
                     outs[x].flags.append("join")
                 continue
             shel, rest, article = split
-            _point_word(outs[i], pwords[j].text, shel, abbreviations, equivalences, abbr_cands, equiv_cands)
-            _point_word(outs[i + 1], pwords[j].text, rest, abbreviations, equivalences, abbr_cands, equiv_cands)
+            _point_word(outs[i], pwords[j].text, shel, abbreviations, equivalences, fixed_words, abbr_cands, equiv_cands)
+            _point_word(outs[i + 1], pwords[j].text, rest, abbreviations, equivalences, fixed_words, abbr_cands, equiv_cands)
             if article:
                 outs[i + 1].flags.append("article")
         elif op[0] == "b":
             o = outs[op[1]]
             if o.status in ("vgu", "deleted"):
                 if o.status == "vgu":
-                    _point_word(o, None, None, abbreviations, equivalences, abbr_cands, equiv_cands)
+                    _point_word(o, None, None, abbreviations, equivalences, fixed_words, abbr_cands, equiv_cands)
                     o.status = "vgu"
                 continue
-            _point_word(o, None, None, abbreviations, equivalences, abbr_cands, equiv_cands)
+            _point_word(o, None, None, abbreviations, equivalences, fixed_words, abbr_cands, equiv_cands)
+
+    # Extra words of the Pointed text, kept with the word they stand next to.
+    gap, last = [], None
+    for k, op in enumerate(ops):
+        if op[0] == "p":
+            if k not in consumed:
+                gap.append(pwords[op[1]])
+            continue
+        outs[op[1]].gap_before, gap = gap, []
+        if op[0] in "mj":
+            for i in range(op[1], op[1] + 1 + (op[0] == "j")):
+                outs[i].source = pwords[op[2]]
+        last = op[1] + (op[0] == "j")
+    if last is not None:
+        outs[last].gap_after = gap
 
     # Neighbouring differences.
     def is_difference(k):
@@ -271,11 +359,11 @@ def _point_group(outs, words, pwords, ops, abbreviations, equivalences, inserts,
         if any(is_difference(x) for x in near):
             targets = [op[1]] if op[0] == "m" else [op[1], op[1] + 1]
             for i in targets:
-                if outs[i].pointed and outs[i].status in ("exact", "spelling", "equivalence"):
+                if outs[i].pointed and outs[i].status in ("exact", "spelling", "equivalence", "fixed"):
                     outs[i].flags.append("neighbour-differs")
 
 
-def _point_word(o, cp_text, cp_clusters, abbreviations, equivalences, abbr_cands, equiv_cands):
+def _point_word(o, cp_text, cp_clusters, abbreviations, equivalences, fixed_words, abbr_cands, equiv_cands):
     w = o.word.text
     o.counterpart = cp_text
     o.cp_clusters = cp_clusters
@@ -285,11 +373,20 @@ def _point_word(o, cp_text, cp_clusters, abbreviations, equivalences, abbr_cands
     if is_abbreviation(w):
         _point_abbreviation(o, abbreviations, abbr_cands)
         return
+    fixed = fixed_words.get(w)
     if cp_clusters is None:
+        if fixed:
+            o.pointed, o.status = fixed, "fixed"
+            return
         o.status = "bare"
         o.flags.append("no-counterpart")
         return
+    cpl = "".join(c.letter for c in cp_clusters)
+    same_word = A.skeleton(w) == A.skeleton(cpl)
     if not has_vowels(cp_clusters):
+        if fixed and same_word:
+            o.pointed, o.status = fixed, "fixed"
+            return
         o.status = "bare"
         o.flags.append("unpointed-source")
         return
@@ -297,9 +394,11 @@ def _point_word(o, cp_text, cp_clusters, abbreviations, equivalences, abbr_cands
     if r:
         o.pointed, o.status = r
         return
+    if fixed and same_word:
+        o.pointed, o.status = fixed, "fixed"
+        return
     o.status = "bare"
-    cpl = "".join(c.letter for c in cp_clusters)
-    if A.skeleton(w) == A.skeleton(cpl):
+    if same_word:
         o.flags.append("spelling-unresolved")
     else:
         o.flags.append("different-word")
@@ -346,8 +445,11 @@ def _point_abbreviation(o, abbreviations, abbr_cands):
 
 
 def _reading_index(texts_dir, current):
-    """letters -> set of distinct readings, over every Pointed text in texts/."""
-    index = collections.defaultdict(set)
+    """The ways each spelling is pointed, over every Pointed text in texts/.
+
+    Returns ({letters: readings} for spellings with more than one, {letters: pointed} for the rest).
+    reading_key collapses differences that don't change the reading."""
+    index = collections.defaultdict(lambda: collections.defaultdict(collections.Counter))
     words = [w for hals in current.perakim.values() for h in hals for w in h.words]
     for path in glob.glob(os.path.join(texts_dir, "*", "menukad.txt")):
         try:
@@ -356,15 +458,33 @@ def _reading_index(texts_dir, current):
             continue
         if other is not current:
             words += [w for hals in other.perakim.values() for h in hals for w in h.words]
-    seen = set()
     for w in words:
         if has_vowels(w.clusters):
-            key = reading_key(w.text)
-            if (w.letters, key) not in seen:
-                seen.add((w.letters, key))
-                index[w.letters].add(w.text)
-    # Distinct readings per spelling (reading_key collapses non-distinctive differences).
-    return {k: sorted(v) for k, v in index.items() if len({reading_key(x) for x in v}) > 1}
+            index[w.letters][reading_key(w.text)][w.text] += 1
+    homographs, known = {}, {}
+    for lets, by_key in index.items():
+        common = sorted(c.most_common(1)[0][0] for c in by_key.values())
+        if len(common) > 1:
+            homographs[lets] = common
+        else:
+            known[lets] = common[0]
+    return homographs, known
+
+
+def _suggest(outs, known, homographs):
+    """Point words the Pointed text lacks here, when it points them only one way elsewhere.
+    With more than one way, the word stays bare and the readings are kept for the reviewer."""
+    for o in outs:
+        lets = letters(o.word.text)
+        if o.pointed or o.flags not in (["no-counterpart"], ["different-word"]):
+            continue
+        if is_abbreviation(o.word.text) or len(lets) < 2:
+            continue
+        if lets not in known:
+            o.homographs = homographs.get(lets, [])
+            continue
+        o.pointed = render(o.word.text, clusters(known[lets]))
+        o.status, o.flags = "suggested", ["suggested"]
 
 
 def _flag_homographs(outs, readings):
@@ -433,10 +553,11 @@ def _flag_followed_variant(note, mapping, hal_outs):
         vkey = _variant_key(vwords)
         if vkey == lemma_key:
             continue
-        if any(is_abbreviation(x) for x in lemma_words) and vkey.startswith(
-            _variant_key([x.rstrip("'" + GERESH) for x in lemma_words])
+        if len(vwords) == len(lemma_words) and all(
+            A.skeleton(v) == A.skeleton(x) or is_abbreviation(x) and A.skeleton(v).startswith(A.skeleton(x))
+            for v, x in zip(vwords, lemma_words)
         ):
-            continue  # the variant just writes out the lemma's abbreviation
+            continue  # the variant just writes out the lemma's abbreviations
         if vkey == cp_key:
             for k in range(max(0, span[0] - 1), min(len(hal_outs), span[-1] + 2)):
                 o = hal_outs[k]
@@ -446,7 +567,7 @@ def _flag_followed_variant(note, mapping, hal_outs):
             return
 
 
-def _point_note(note, mapping, outcomes, abbreviations, equivalences, abbr_cands):
+def _point_note(note, mapping, outcomes, abbreviations, equivalences, fixed_words, abbr_cands):
     edits = []
     lemma = []
     for lw, k in mapping:
@@ -466,13 +587,13 @@ def _point_note(note, mapping, outcomes, abbreviations, equivalences, abbr_cands
             if op[0] != "m":
                 continue
             vw, o = v.words[op[1]], lemma[op[2]][1]
-            text = _point_variant_word(vw.text, o, abbreviations, equivalences)
+            text = _point_variant_word(vw.text, o, abbreviations, equivalences, fixed_words)
             if text and text != vw.text:
                 edits.append((vw.start, vw.end, text))
     return edits
 
 
-def _point_variant_word(v, o, abbreviations, equivalences):
+def _point_variant_word(v, o, abbreviations, equivalences, fixed_words):
     if is_acronym(v) or len(letters(v)) <= 1:
         return None
     if is_abbreviation(v):
@@ -486,7 +607,7 @@ def _point_variant_word(v, o, abbreviations, equivalences):
         r = transfer(v, o.cp_clusters, equivalences)
         if r:
             return r[0]
-    return None
+    return fixed_words.get(v)
 
 
 # ---------------------------------------------------------------- output
@@ -526,6 +647,6 @@ def _check_output(raw, output, outcomes):
         if not o.status:
             raise AssertionError(f"{o.word.id} {o.word.text} was neither pointed nor flagged")
         if o.pointed is None and not o.flags and not o.correction and o.status not in (
-            "acronym", "single", "deleted", "vgu", "abbreviation"
+            "acronym", "single", "deleted", "vgu", "abbreviation", "colophon"
         ):
             raise AssertionError(f"{o.word.id} {o.word.text} left bare without a flag")

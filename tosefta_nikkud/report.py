@@ -1,235 +1,310 @@
-"""The review report: one HTML page per masekhet."""
+"""The review page: one self-contained HTML file per masekhet.
 
+It shows the Pointed text, the Base text and the result side by side, and every word that was handled
+the same way together. This module works out what the page shows; `page/` holds how it looks and
+behaves. The same page is opened as a file or a website (answers are downloaded) or served by
+`review.py` (answers are saved directly)."""
+
+import base64
 import collections
+import difflib
 import html
+import json
+import os
 import re
 
-from .pipeline import BARE_REASONS, REASONS
+from .hebrew import clusters, has_vowels, letters, reading_key, strip_marks
+from .transfer import adapt, transfer
 
-CONTEXT = 7
-
-
-def _e(s):
-    return html.escape(s or "", quote=True)
+PAGE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "page")
+LINE = 40  # letters and spaces that fit on one line of a column
+# Flags that mean the two texts differ at the word itself, not just near it.
+DIFFERS = {
+    "no-counterpart", "different-word", "suggested", "spelling-unresolved", "abbreviation-mismatch", "join",
+    "article",
+}
+# Groups of places to review, in the order they are listed.
+OPEN = {
+    "word": "Different word",
+    "missing": "Missing from pointed edition",
+    "extra": "Extra words in pointed edition",
+    "spelling": "Spelling",
+    "abbreviation": "Abbreviations",
+    "article": "\u05e9\u05dc + article",
+    "source": "No nikkud in pointed edition",
+    "variant": "Other manuscript",
+    "reading": "Two readings",
+    "near": "Next to a difference",
+}
+# Groups of words a rule has settled, by Outcome.status.
+SETTLED = {
+    "reading": "Two readings",
+    "spelling": "Spelling",
+    "abbreviation": "Abbreviations",
+    "equivalence": "Interchangeable spellings",
+    "fixed": "Fixed nikkud",
+    "vgu": "Completed verses",
+    "single": "Single letters",
+    "acronym": "Acronyms",
+    "deleted": "Deleted by Lieberman",
+    "colophon": "Closing lines",
+}
 
 
 def _note_text(raw):
-    t = re.sub(r"<big>(.*?)</big>", r"⟨\1⟩", raw, flags=re.S)
-    t = re.sub(r"<b>(.*?)</b>", r"\1", t, flags=re.S)
-    t = re.sub(r"<small>(.*?)</small>", r"\1", t, flags=re.S)
+    t = re.sub(r"<big>(.*?)</big>", r"\1:", raw, flags=re.S)
+    t = re.sub(r":\s*(?=\S+:)", " ", t)  # sigla that share a reading
     return re.sub(r"<[^>]+>", "", t).strip()
 
 
-def build(result) -> str:
+def options(o, frequency) -> list:
+    """The pointings to offer for a word, the same way round wherever it appears.
+    `frequency`: how often the masekhet uses each reading."""
+    out = []
+
+    def add(form):
+        if form and form != o.word.text and reading_key(form) not in [reading_key(f) for f in out]:
+            # Show the word as it is pointed now, not a form that differs only in an initial dagesh.
+            same = o.pointed and reading_key(o.pointed) == reading_key(form)
+            out.append(o.pointed if same else form)
+
+    for reading in sorted(o.homographs, key=lambda r: -frequency[reading_key(r)]):
+        r = transfer(o.word.text, clusters(reading))
+        add(r and r[0])
+    if o.pointed and reading_key(o.pointed) not in [reading_key(f) for f in out]:
+        out.insert(0, o.pointed)
+    if o.cp_clusters and has_vowels(o.cp_clusters) and (o.pointed is None or o.correction):
+        add(adapt(o.word.text, o.cp_clusters))
+    return out
+
+
+def group_of(words) -> str:
+    """The OPEN group of a place: the plainest reason it needs a look."""
+    flags = {f for o in words for f in o.flags}
+    lacking = [o for o in words if {"no-counterpart", "suggested", "different-word"} & set(o.flags)]
+    if lacking:
+        return "word" if any(o.source for o in lacking) else "missing"
+    for group, reasons in (
+        ("spelling", {"spelling-unresolved", "join"}),
+        ("abbreviation", {"unknown-abbreviation", "abbreviation-mismatch"}),
+        ("article", {"article"}),
+        ("source", {"unpointed-source"}),
+    ):
+        if reasons & flags:
+            return group
+    if any(o.gap_before or o.gap_after for o in words):
+        return "extra"
+    return "variant" if "follows-variant" in flags else "reading" if "homograph" in flags else "near"
+
+
+def letter_difference(o) -> str:
+    """What our spelling adds (+), leaves out (\u2212) or changes (\u2192), or "" for unlike words."""
+    a, b = "".join(c.letter for c in o.cp_clusters or []), letters(o.word.text)
+    m = difflib.SequenceMatcher(None, a, b, autojunk=False)
+    if m.ratio() < 0.6:
+        return ""
+    parts = []
+    for op, i, j, k, l in m.get_opcodes():
+        if op == "insert":
+            parts.append("+" + b[k:l])
+        elif op == "delete":
+            parts.append("\u2212" + a[i:j])
+        elif op == "replace":
+            parts.append(f"{a[i:j]}\u2192{b[k:l]}")
+    return "  ".join(parts)
+
+
+def _units(raw, halakhot):
+    """The words of some halakhot as [text before, word, punctuation after, halakhah number or ""]."""
+    def between(a, b):
+        t = re.sub(r"<tn>.*?</tn>", "", raw[a:b], flags=re.S)
+        return re.sub(r"\s+", " ", re.sub(r"<[^>]+>", "", t))
+
+    units = []
+    for h in halakhot:
+        pos = h.start
+        for n, w in enumerate(h.words):
+            gap = between(pos, w.start)
+            if n:
+                units[-1][2] = re.match(r"\S*", gap).group()
+                gap = gap[len(units[-1][2]):]
+            units.append([gap, w.text, "", "" if n else h.label])
+            pos = w.end
+        if h.words:
+            units[-1][2] = between(pos, h.end).rstrip()
+    return units
+
+
+def _cuts(sources, count):
+    """Where both texts can start a new line together: [(Base word, Pointed word)].
+    `sources`: the Pointed word matched with each Base word, or None. `count`: Pointed words in all."""
+    following, after = count, [0] * len(sources)
+    for k in range(len(sources) - 1, -1, -1):
+        following = after[k] = following if sources[k] is None else sources[k]
+    cuts, last = [], -1
+    for k, s in enumerate(sources):
+        # An unmatched word has no place of its own in the Pointed text, unless nothing is skipped there.
+        if k and after[k] > last and (s is not None or after[k] == last + 1):
+            cuts.append((k, after[k]))
+        last = last if s is None else s
+    return cuts
+
+
+def _lines(base, pointed, sources):
+    """Break a halakhah into short lines that start with the same word in both texts, at punctuation
+    where possible. Returns [(Base units, Pointed units)]."""
+    cuts = [(0, 0)] + _cuts(sources, len(pointed)) + [(len(base), len(pointed))]
+
+    def length(units):
+        return sum(len(strip_marks("".join(u[:3]))) for u in units)
+
+    def pause(i):
+        k, s = cuts[i]
+        if k == len(base) or base[k][3]:
+            return "."
+        marks = base[k - 1][2] + (pointed[s - 1][2] if s else "")
+        return "." if "." in base[k - 1][2] else "," if re.search("[.,:;?!]", marks) else ""
+
+    pauses = [pause(i) if i else "." for i in range(len(cuts))]
+    best = [(0, 0)] + [None] * (len(cuts) - 1)  # (cost, previous cut)
+    for j in range(1, len(cuts)):
+        for i in range(j - 1, -1, -1):
+            size = max(length(base[cuts[i][0]:cuts[j][0]]), length(pointed[cuts[i][1]:cuts[j][1]]))
+            if best[j] and size > 2 * LINE:
+                break
+            cost = best[i][0] + (1 - min(size, LINE) / LINE) ** 2 + max(0, size - LINE)
+            cost += {".": 0, ",": 0.2, "": 3}[pauses[j]] + 1.5 * pauses[i + 1:j].count(".")
+            if not best[j] or cost < best[j][0]:
+                best[j] = (cost, i)
+    lines, j = [], len(cuts) - 1
+    while j:
+        i = best[j][1]
+        lines.append((base[cuts[i][0]:cuts[j][0]], pointed[cuts[i][1]:cuts[j][1]]))
+        j = i
+    return lines[::-1]
+
+
+def _rows(result, source_index):
+    """The two texts, one row per group of matched halakhot. Fills source_index: id(PWord) -> position."""
+    source_of = {id(o.word): o.source for o in result.outcomes}
+    rows = []
+    for perek, pairing in zip(result.base.perakim, result.pairings):
+        phals = result.pointed.perakim[perek.label]
+        for g in pairing.groups:
+            base = [perek.halakhot[i] for i in g.base]
+            pointed = [phals[j] for j in g.pointed]
+            position = {id(w): n for n, w in enumerate(w for h in pointed for w in h.words)}
+            for i in position:
+                source_index[i] = len(source_index)
+            sources = [position.get(id(source_of[id(w)])) for h in base for w in h.words]
+            bl, pl = [h.label for h in base], [h.label for h in pointed]
+            rows.append({
+                "perek": perek.label,
+                "lines": _lines(_units(result.base.raw, base), _units(result.pointed.raw, pointed), sources),
+                "check": not g.overridden and not (len(bl) == 1 and bl == pl and g.ratio >= 0.5),
+            })
+    return rows
+
+
+def _split(pairs, smallest):
+    """[(label, item)] -> [{label, items}], largest first; rarer labels share an unlabelled group."""
+    by = collections.defaultdict(list)
+    for label, item in pairs:
+        by[label].append(item)
+    rest = [i for label, items in by.items() if not label or len(items) < smallest for i in items]
+    subs = [{"label": label, "items": i} for label, i in by.items() if label and len(i) >= smallest]
+    subs.sort(key=lambda s: -len(s["items"]))
+    return subs + ([{"label": "", "items": sorted(rest)}] if rest else [])
+
+
+def _settled_as(o):
+    """(SETTLED group, pattern within it) of a word nobody is asked about, or None."""
+    if o.settled:
+        return "reading", " / ".join(o.homographs)
+    if o.flags or o.status not in SETTLED:
+        return None
+    if o.status in ("spelling", "equivalence"):
+        return o.status, letter_difference(o)
+    if o.status in ("abbreviation", "fixed", "single", "acronym"):
+        return o.status, o.word.text
+    return o.status, ""
+
+
+def data(result) -> dict:
+    """Everything the page shows, as plain data. Words are referred to by their position in the text."""
     outs = result.outcomes
-    by_hal = collections.defaultdict(list)
-    for k, o in enumerate(outs):
-        by_hal[(o.word.perek, o.word.halakhah)].append(k)
+    source_index = {}
+    rows = _rows(result, source_index)
+    frequency = collections.Counter(reading_key(o.counterpart) for o in outs if o.settled)
     notes_for = collections.defaultdict(list)
     for note, mapping in result.notes:
         for _, k in mapping:
             if k is not None:
-                notes_for[k].append(note)
+                notes_for[k].append(_note_text(note.raw))
 
-    flagged = [k for k, o in enumerate(outs) if o.flags]
-    open_count = sum(1 for k in flagged if not outs[k].correction)
-    bare_flagged = sum(1 for o in outs if o.flags and o.pointed is None and not o.correction)
-    pointed_count = sum(1 for o in outs if o.pointed)
-    reason_counts = collections.Counter(r for k in flagged if not outs[k].correction for r in outs[k].flags)
+    words = []
+    for k, o in enumerate(outs):
+        w = {"loc": o.word.id, "text": o.text}
+        extra = {
+            "src": source_index[id(o.source)] if o.source else None,
+            "gap": [source_index[id(p)] for p in o.gap_before + o.gap_after],
+            "vc": o.completion,
+            "corrected": bool(o.correction),
+            "options": options(o, frequency) if o.flags or o.homographs else [],
+            # Bare words need an answer of their own; pointed ones can be kept together.
+            "ask": bool(o.flags) and o.pointed is None and not o.correction,
+            "differs": bool(DIFFERS & set(o.flags)),
+            "notes": list(dict.fromkeys(notes_for[k])) if o.flags else [],
+        }
+        words.append(dict(w, **{key: v for key, v in extra.items() if v not in (None, "", False, [])}))
 
-    parts = [HEAD.replace("{title}", _e(result.name))]
-    parts.append(f'<header><h1>{_e(result.name)}</h1><p class="sub">Review report</p></header>')
+    places, by_group = [], collections.defaultdict(list)
+    for item in result.items:
+        at = [outs[k] for k in item]
+        differing = [o for o in at if DIFFERS & set(o.flags)]
+        pattern = ""
+        if len(differing) == 1 and differing[0].source and "article" not in differing[0].flags:
+            pattern = letter_difference(differing[0])
+        group = group_of(at)
+        by_group[group].append((pattern, len(places)))
+        places.append({"group": group, "words": item})
+    settled = collections.defaultdict(list)
+    for k, o in enumerate(outs):
+        s = _settled_as(o)
+        if s:
+            settled[s[0]].append((s[1], k))
 
-    # Summary
-    parts.append('<section><h2>Summary</h2><div class="stats">')
-    for label, value in [
-        ("words in the running text", len(outs)),
-        ("pointed", pointed_count),
-        ("flags to review", open_count),
-        ("left bare and flagged", bare_flagged),
-        ("verse completions", result.vc_count),
-        ("corrections applied", sum(1 for o in outs if o.correction)),
-    ]:
-        parts.append(f'<div class="stat"><b>{value}</b><span>{label}</span></div>')
-    parts.append("</div>")
-    if result.correction_problems:
-        parts.append('<div class="warn"><b>corrections.tsv problems</b><ul>')
-        parts += [f"<li>{_e(p)}</li>" for p in result.correction_problems]
-        parts.append("</ul></div>")
-    parts.append("</section>")
-
-    # Halakhah pairing
-    parts.append('<section><h2>Halakhah pairing</h2><p class="hint">Base halakhot paired with Pointed '
-                 'halakhot by shared words. Rows needing a look are highlighted; override with '
-                 '<code>halakhot.tsv</code>.</p><div class="scroll"><table class="pairing"><tr><th>Perek</th>'
-                 '<th>Base</th><th>Pointed</th><th>Shared words</th><th></th></tr>')
-    for p in result.pairings:
-        for g in p.groups:
-            bl = [p.base_labels[i] for i in g.base]
-            pl = [p.pointed_labels[j] for j in g.pointed]
-            ok = len(bl) == 1 and bl == pl and g.ratio >= 0.5
-            note = "override" if g.overridden else ("" if ok else "check")
-            parts.append(
-                f'<tr class="{"" if ok else "hl"}"><td>{_e(p.perek)}</td><td>{_e(", ".join(bl) or "—")}</td>'
-                f'<td>{_e(", ".join(pl) or "—")}</td><td>{g.ratio:.0%}</td><td>{note}</td></tr>'
-            )
-    parts.append("</table></div></section>")
-
-    # Flags
-    parts.append('<section><h2>Flags</h2><div class="filters" id="filters">')
-    for r, n in sorted(reason_counts.items(), key=lambda x: -x[1]):
-        kind = "bare" if r in BARE_REASONS else "pointed"
-        parts.append(
-            f'<label class="chip {kind}" title="{_e(REASONS[r])}"><input type="checkbox" checked value="{r}"> '
-            f"{r} <span>{n}</span></label>"
-        )
-    parts.append('<label class="chip"><input type="checkbox" id="show-resolved"> show corrected</label></div>')
-    parts.append('<p class="hint">Copy a row\'s line into <code>corrections.tsv</code>, then edit its last '
-                 'column to the pointing you want, or <code>bare</code>. Red reasons left the word bare; '
-                 'amber ones pointed it but want a check.</p>')
-    current = None
-    for k in flagged:
-        o = outs[k]
-        hal = (o.word.perek, o.word.halakhah)
-        if hal != current:
-            if current is not None:
-                parts.append("</div>")
-            current = hal
-            parts.append(f'<div class="hal"><h3>Perek {_e(hal[0])}, halakhah {_e(hal[1])}</h3>')
-        ks = by_hal[hal]
-        pos = ks.index(k)
-        before = " ".join(outs[x].text for x in ks[max(0, pos - CONTEXT):pos])
-        after = " ".join(outs[x].text for x in ks[pos + 1:pos + 1 + CONTEXT])
-        line = f"{o.word.id}\t{o.word.text}\t{o.pointed or 'bare'}"
-        reasons = "".join(
-            f'<span class="chip {"bare" if r in BARE_REASONS else "pointed"}" title="{_e(REASONS[r])}">{r}</span>'
-            for r in o.flags
-        )
-        extra = []
-        if o.homographs:
-            extra.append("readings seen: " + " · ".join(o.homographs))
-        if o.variant_sigla:
-            extra.append("follows ⟨" + " ".join(o.variant_sigla) + "⟩")
-        for note in notes_for.get(k, []):
-            extra.append("note: " + _note_text(note.raw))
-        if o.correction:
-            extra.append("corrected to: " + (o.correction.pointed or "bare"))
-        parts.append(
-            f'<div class="flag{" resolved" if o.correction else ""}" data-reasons="{" ".join(o.flags)}">'
-            f'<div class="meta"><code class="loc">{_e(o.word.id)}</code>{reasons}</div>'
-            f'<div class="ctx" dir="rtl" lang="he">{_e(before)} <mark>{_e(o.text)}</mark> {_e(after)}</div>'
-            f'<div class="cmp" dir="rtl" lang="he"><span>Base: <b>{_e(o.word.text)}</b></span>'
-            f'<span>Pointed text: <b>{_e(o.counterpart or "—")}</b></span></div>'
-            + "".join(f'<div class="extra" dir="rtl" lang="he">{_e(x)}</div>' for x in extra)
-            + f'<div class="tsv"><input readonly value="{_e(line)}" dir="ltr"><button type="button">copy</button></div>'
-            "</div>"
-        )
-    if current is not None:
-        parts.append("</div>")
-    if not flagged:
-        parts.append("<p>No flags.</p>")
-    parts.append("</section>")
-
-    # Spelling conversions
-    parts.append(f'<section><details><summary><h2>Full-spelling conversions ({len(result.spelling)})</h2></summary>'
-                 '<p class="hint">Pointed by the full-spelling rules; listed for a quick look, not flagged.</p>'
-                 '<div class="scroll"><table><tr><th>Location</th><th>Output</th><th>Pointed text</th></tr>')
-    for o in result.spelling:
-        parts.append(f'<tr><td><code>{_e(o.word.id)}</code></td><td dir="rtl" lang="he">{_e(o.pointed)}</td>'
-                     f'<td dir="rtl" lang="he">{_e(o.counterpart)}</td></tr>')
-    parts.append("</table></div></details></section>")
-
-    # Candidates
-    parts.append('<section><h2>Candidates for <code>data/</code></h2>')
-    parts.append('<h3>abbreviations.tsv</h3>')
-    if result.abbreviation_candidates:
-        parts.append('<div class="scroll"><table><tr><th>Abbreviation</th><th>Pointed text has</th></tr>')
-        for a, c in sorted(result.abbreviation_candidates.items(), key=lambda x: -sum(x[1].values())):
-            seen = " · ".join(f"{w} ×{n}" for w, n in c.most_common())
-            parts.append(f'<tr><td dir="rtl" lang="he">{_e(a)}</td><td dir="rtl" lang="he">{_e(seen)}</td></tr>')
-        parts.append("</table></div>")
-    else:
-        parts.append("<p>None.</p>")
-    parts.append('<h3>equivalences.tsv</h3>')
-    if result.equivalence_candidates:
-        parts.append('<div class="scroll"><table><tr><th>Base</th><th>Pointed text</th><th>Times</th></tr>')
-        for (a, b), n in result.equivalence_candidates.most_common():
-            parts.append(f'<tr><td dir="rtl" lang="he">{_e(a)}</td><td dir="rtl" lang="he">{_e(b)}</td><td>{n}</td></tr>')
-        parts.append("</table></div>")
-    else:
-        parts.append("<p>None.</p>")
-    parts.append("</section>")
-    parts.append(SCRIPT)
-    return "\n".join(parts)
+    return {
+        "name": result.name,
+        "title": result.name.replace("-", " ").title(),
+        "file": result.corrections_text,
+        "problems": result.correction_problems,
+        "rows": rows,
+        "words": words,
+        "places": places,
+        "open": [{"id": g, "title": t, "subs": _split(by_group[g], 2)} for g, t in OPEN.items() if g in by_group],
+        "settled": [{"id": g, "title": t, "subs": _split(settled[g], 1)} for g, t in SETTLED.items() if g in settled],
+    }
 
 
-HEAD = """<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{title}: review report</title>
-<style>
-:root{--bg:#fbfaf7;--fg:#1f1d1a;--muted:#6b665e;--line:#e4e0d8;--card:#fff;--hl:#fff6dd;
---bare:#b3261e;--bare-bg:#fbe9e7;--pt:#8a5a00;--pt-bg:#fdf0d5;--mark:#ffe28a;color-scheme:light}
-@media (prefers-color-scheme:dark){:root{--bg:#171614;--fg:#ece8e1;--muted:#a19b91;--line:#34312c;
---card:#201e1b;--hl:#3a3220;--bare:#ff8a80;--bare-bg:#3d1d1a;--pt:#ffc66b;--pt-bg:#3a2d14;--mark:#6b5a1e;color-scheme:dark}}
-*{box-sizing:border-box}
-body{margin:0;padding:24px 16px 64px;background:var(--bg);color:var(--fg);
-font:15px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif;max-width:980px;margin-inline:auto}
-[lang=he]{font-family:"SBL Hebrew","Ezra SIL","Taamey Frank CLM","Noto Serif Hebrew","Times New Roman",serif;font-size:1.25em}
-h1{margin:0;font-size:1.6em}.sub{margin:0;color:var(--muted)}
-h2{font-size:1.15em;margin:32px 0 8px}h3{font-size:1em;margin:20px 0 8px;color:var(--muted)}
-section{border-top:1px solid var(--line);margin-top:24px}
-.hint{color:var(--muted);font-size:.9em}
-code{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:.88em}
-.stats{display:flex;flex-wrap:wrap;gap:12px}
-.stat{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:10px 14px;min-width:120px}
-.stat b{display:block;font-size:1.4em}.stat span{color:var(--muted);font-size:.85em}
-.warn{background:var(--bare-bg);border-radius:8px;padding:8px 14px;margin-top:12px}
-.scroll{overflow-x:auto}
-table{border-collapse:collapse;width:100%}th,td{text-align:start;padding:4px 10px;border-bottom:1px solid var(--line)}
-th{font-weight:600;color:var(--muted);font-size:.85em}
-tr.hl td{background:var(--hl)}
-.filters{display:flex;flex-wrap:wrap;gap:6px;margin:8px 0}
-.chip{display:inline-flex;align-items:center;gap:4px;border-radius:999px;padding:1px 10px;font-size:.82em;
-border:1px solid var(--line);background:var(--card);white-space:nowrap}
-.chip.bare{color:var(--bare);background:var(--bare-bg);border-color:transparent}
-.chip.pointed{color:var(--pt);background:var(--pt-bg);border-color:transparent}
-.chip span{opacity:.75}
-.flag{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:10px 14px;margin:8px 0}
-.flag.resolved{opacity:.55}
-.meta{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
-.loc{margin-inline-end:6px}
-.ctx{margin:6px 0;line-height:1.9}
-mark{background:var(--mark);color:inherit;border-radius:3px;padding:0 2px}
-.cmp{display:flex;flex-wrap:wrap;gap:18px;font-size:.95em}.cmp span{color:var(--muted)}.cmp b{color:var(--fg);font-weight:600}
-.extra{color:var(--muted);font-size:.9em}
-.tsv{display:flex;gap:6px;margin-top:6px}
-.tsv input{flex:1;min-width:0;font:inherit;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:.85em;
-padding:3px 6px;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--fg)}
-.tsv button{font:inherit;font-size:.85em;padding:2px 10px;border:1px solid var(--line);border-radius:6px;
-background:var(--card);color:var(--fg);cursor:pointer}
-details summary{cursor:pointer}details summary h2{display:inline}
-</style></head><body>"""
+def _read(name):
+    with open(os.path.join(PAGE, name), encoding="utf-8") as f:
+        return f.read()
 
-SCRIPT = """<script>
-(function(){
-  const boxes=[...document.querySelectorAll('#filters input[value]')];
-  const showResolved=document.getElementById('show-resolved');
-  function apply(){
-    const on=new Set(boxes.filter(b=>b.checked).map(b=>b.value));
-    document.querySelectorAll('.flag').forEach(f=>{
-      const rs=f.dataset.reasons.split(' ');
-      const vis=rs.some(r=>on.has(r)) && (showResolved.checked || !f.classList.contains('resolved'));
-      f.hidden=!vis;
-    });
-    document.querySelectorAll('.hal').forEach(h=>{h.hidden=![...h.querySelectorAll('.flag')].some(f=>!f.hidden)});
-  }
-  boxes.forEach(b=>b.addEventListener('change',apply));
-  if(showResolved) showResolved.addEventListener('change',apply);
-  document.querySelectorAll('.tsv button').forEach(btn=>btn.addEventListener('click',()=>{
-    const inp=btn.previousElementSibling; inp.select();
-    try{navigator.clipboard.writeText(inp.value).then(()=>{btn.textContent='copied';setTimeout(()=>btn.textContent='copy',1200)})}
-    catch(e){document.execCommand('copy')}
-  }));
-  apply();
-})();
-</script></body></html>"""
+
+def _font(name):
+    with open(os.path.join(PAGE, "fonts", name), "rb") as f:
+        return "data:font/woff2;base64," + base64.b64encode(f.read()).decode()
+
+
+def build(result, token=None) -> str:
+    """The page. With a `token` it saves answers to the server that sent it."""
+    payload = dict(data(result), token=token)
+    css = re.sub(r"url\(fonts/([^)]+)\)", lambda m: f"url({_font(m.group(1))})", _read("review.css"))
+    parts = {
+        "TITLE": html.escape(payload["title"]),
+        "CSS": css,
+        "DATA": json.dumps(payload, ensure_ascii=False).replace("<", "\\u003c"),
+        "JS": _read("review.js"),
+    }
+    return re.sub(r"\{\{(\w+)\}\}", lambda m: parts[m.group(1)], _read("review.html"))

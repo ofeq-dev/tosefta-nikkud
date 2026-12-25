@@ -70,6 +70,16 @@ def read_equivalences(path) -> set:
     return pairs
 
 
+def read_fixed_words(path) -> dict:
+    """Base spelling -> its one fixed pointing."""
+    out = {}
+    for i, (word, pointed) in _rows(path, 2):
+        if not word or strip_marks(pointed) != word or pointed == word:
+            raise FormatError(f"{path}:{i}: {pointed} is not the word {word} with nikkud")
+        out[word] = pointed
+    return out
+
+
 @dataclass
 class Correction:
     line: int
@@ -94,6 +104,31 @@ def read_corrections(path) -> tuple:
             problems.append(f"line {i}: {loc} is corrected twice")
         out[loc] = Correction(i, loc, word, pointed)
     return out, problems
+
+
+def update_corrections(path, changes):
+    """Write a reviewer's answers into corrections.tsv, leaving its other lines alone.
+
+    `changes`: location -> (word, pointed form or "bare"), or None to remove the correction."""
+    for loc, change in changes.items():
+        if any(ch in "\t\r\n" for part in (loc, *(change or ())) for ch in part):
+            raise ValueError(f"{loc}: tab or newline in a correction")
+        if change and change[1] != "bare" and strip_marks(change[1]) != change[0]:
+            raise ValueError(f"{loc}: {change[1]} is not the word {change[0]} with nikkud")
+    lines = []
+    if os.path.exists(path):
+        with open(path, encoding="utf-8") as f:
+            lines = f.read().lstrip("\ufeff").splitlines()
+    kept = lines[:1] or ["location\tword\tpointed"]
+    kept += [
+        ln for ln in lines[1:]
+        if ln.lstrip().startswith("#") or nfc(ln.split("\t")[0].strip()) not in changes
+    ]
+    kept += ["\t".join((loc, *change)) for loc, change in changes.items() if change]
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write("\n".join(kept) + "\n")
+    os.replace(tmp, path)
 
 
 def read_halakhah_overrides(path) -> dict:

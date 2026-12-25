@@ -1,0 +1,16 @@
+word	pointed
+# Spellings with one fixed pointing, used when the Pointed text's spelling can't be carried over
+#   or it lacks the word. ירושלם without the second yod is pointed as in Yehoshua 10:1.
+ירושלם	יְרוּשָׁלִַם
+בירושלם	בִּירוּשָׁלִַם
+לירושלם	לִירוּשָׁלִַם
+מירושלם	מִירוּשָׁלִַם
+כירושלם	כִּירוּשָׁלִַם
+וירושלם	וִירוּשָׁלִַם
+ובירושלם	וּבִירוּשָׁלִַם
+ולירושלם	וּלִירוּשָׁלִַם
+ומירושלם	וּמִירוּשָׁלִַם
+שבירושלם	שֶׁבִּירוּשָׁלִַם
+שלירושלם	שֶׁלִּירוּשָׁלִַם
+שמירושלם	שֶׁמִּירוּשָׁלִַם
+שירושלם	שֶׁיְּרוּשָׁלִַם

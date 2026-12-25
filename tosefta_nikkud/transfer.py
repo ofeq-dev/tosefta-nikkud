@@ -1,8 +1,10 @@
 """Moving the pointing of one word onto the letters of another."""
 
+import difflib
+
 from .hebrew import (
     BEGEDKEFET, DAGESH, HIRIQ, HOLAM, PATAH, QAMATS, QUBUTS, SHEVA, TSERE, VOWELS,
-    Cluster, letters, render, same_letter,
+    Cluster, final_to_regular, letters, render, same_letter,
 )
 
 EXACT, SPELLING, EQUIVALENCE = "exact", "spelling", "equivalence"
@@ -30,7 +32,8 @@ def full_spelling(bl: str, pcl: list):
     """Match base letters to pointed clusters where one side has an extra vav or yod.
 
     Base has the extra letter:   qubuts + ו → shuruq (כֻּלָּן → כּוּלָּן); holam + ו → holam male
-                                 (לָבֹא → לָבוֹא); hiriq/tsere + י → bare yod (אֵלּוּ → אֵילּוּ).
+                                 (לָבֹא → לָבוֹא); hiriq/tsere + י → bare yod (אֵלּוּ → אֵילּוּ);
+                                 a doubled yod keeps the marks on the first (חַיָּבִין → חַיָּיבִין).
     Pointed has the extra letter: holam male / shuruq move back as holam / qubuts; a bare yod
                                  after hiriq or tsere is dropped.
     Anything else fails."""
@@ -48,7 +51,7 @@ def full_spelling(bl: str, pcl: list):
             elif bl[i] == "ו" and HOLAM in prev.marks:
                 prev.marks.discard(HOLAM)
                 out.append(Cluster("ו", {HOLAM}))
-            elif bl[i] == "י" and prev.marks & {HIRIQ, TSERE}:
+            elif bl[i] == "י" and (prev.marks & {HIRIQ, TSERE} or prev.letter == "י"):
                 out.append(Cluster("י"))
             else:
                 return None
@@ -68,6 +71,23 @@ def full_spelling(bl: str, pcl: list):
             continue
         return None
     return out if changed else None
+
+
+def adapt(base_word: str, pcl: list):
+    """A starting point for a reviewer: the marks of a similar word on whatever letters it shares.
+
+    Unlike `transfer` this guesses, so its result is only ever offered as a choice."""
+    bl = letters(base_word)
+    a, b = final_to_regular(bl), final_to_regular("".join(c.letter for c in pcl))
+    sm = difflib.SequenceMatcher(None, a, b, autojunk=False)
+    if sm.ratio() < 0.6:
+        return None
+    marks = [set() for _ in bl]
+    for op, i1, i2, j1, j2 in sm.get_opcodes():
+        if op == "equal" or op == "replace" and i2 - i1 == j2 - j1:
+            for i, j in zip(range(i1, i2), range(j1, j2)):
+                marks[i] = set(pcl[j].marks)
+    return render(base_word, [Cluster(ch, m) for ch, m in zip(bl, marks)])
 
 
 def split_join(pcl: list, shel_len: int = 2):
